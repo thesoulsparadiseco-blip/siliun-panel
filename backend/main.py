@@ -26,13 +26,14 @@ from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from . import storage, logic, audit, notify, claude_client
+from . import storage, logic, audit, notify, claude_client, automejora
 from .auth import verify_admin
 from .agent_auth import verify_agent
-from .models import StateUpdate, NoteUpdate, MessagePayload, AuditLogEntry, UserCreate, AgentChatRequest
+from .models import StateUpdate, NoteUpdate, MessagePayload, AuditLogEntry, UserCreate, AgentChatRequest, AgentLearnRequest, AgentImproveRequest
 from .organismo_router import router as organismo_router
 
 AGENT_DAILY_LIMIT = int(os.getenv("AGENT_DAILY_LIMIT", "300"))
+LEARN_DAILY_LIMIT = int(os.getenv("AGENT_LEARN_DAILY_LIMIT", "60"))
 
 app = FastAPI(title="Siliun Panel Admin API", version="1.0.0")
 
@@ -214,11 +215,50 @@ def agent_chat(payload: AgentChatRequest, token: str = Depends(verify_agent)):
         raise HTTPException(429, str(e))
 
     try:
-        reply = claude_client.ask(payload.message, payload.history)
+        reply = claude_client.ask(payload.message, payload.history, automejora.bloque_lecciones(payload.lessons))
     except RuntimeError as e:
         raise HTTPException(502, str(e))
 
-    return {"reply": reply}
+    # ¿Este mensaje corrige la respuesta anterior? El navegador lo cuenta y,
+    # si es que sí, pide la lección a /api/agent/learn (sin frenar el chat).
+    prev_reply = next((m.text for m in reversed(payload.history) if m.role == "agent"), None)
+    prev_question = None
+    if payload.history and payload.history[-1].role == "agent":
+        prev_question = next((m.text for m in reversed(payload.history[:-1]) if m.role == "user"), None)
+    correction = automejora.es_correccion(payload.message, prev_reply, prev_question)
+    return {"reply": reply, "correction": correction}
+
+
+# ---------------- Auto-mejora del agente (backend/automejora.py) ----------------
+# Sin estado en el servidor: el navegador manda su estado y guarda el que vuelve.
+
+def _learn_quota():
+    try:
+        storage.check_rate_limit("agent-learn", limit=LEARN_DAILY_LIMIT)
+    except storage.RateLimitExceeded as e:
+        raise HTTPException(429, str(e))
+
+
+@app.post("/api/agent/learn")
+def agent_learn(payload: AgentLearnRequest, token: str = Depends(verify_agent)):
+    _learn_quota()
+    try:
+        state, lesson = automejora.aprender(
+            payload.state, payload.question, payload.bad_reply, payload.correction, payload.new_reply, claude_client.complete
+        )
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
+    return {"state": state, "lesson": lesson}
+
+
+@app.post("/api/agent/improve")
+def agent_improve(payload: AgentImproveRequest, token: str = Depends(verify_agent)):
+    _learn_quota()
+    try:
+        state, result = automejora.mejorar(payload.state, claude_client.complete, forzar=payload.force)
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
+    return {"state": state, "result": result}
 
 
 app.include_router(organismo_router)

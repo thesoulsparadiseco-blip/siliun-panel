@@ -31,16 +31,27 @@ igual que Claude en una conversación normal. Responde en español salvo que \
 te escriban en otro idioma, con calidez pero sin relleno innecesario."""
 
 
-def ask(message: str, history: list) -> str:
-    if not ANTHROPIC_API_KEY:
-        raise RuntimeError("ANTHROPIC_API_KEY no está configurada en el servidor")
-
+def ask(message: str, history: list, extra_system: str = "") -> str:
+    """extra_system: lecciones aprendidas (backend/automejora.bloque_lecciones)."""
     messages = []
     for entry in history[-MAX_HISTORY_MESSAGES:]:
         role = "assistant" if entry.role == "agent" else "user"
         messages.append({"role": role, "content": entry.text})
     messages.append({"role": "user", "content": message})
+    return _send(SYSTEM_PROMPT + extra_system, messages, MAX_TOKENS)
 
+
+def complete(prompt: str, max_tokens: int = 700) -> str:
+    """Una sola petición sin historial: la usa la auto-mejora (backend/automejora.py)."""
+    return _send("Responde exactamente en el formato que se pide, sin preámbulos.", [{"role": "user", "content": prompt}], max_tokens, temperature=0.2)
+
+
+def _send(system: str, messages: list, max_tokens: int, temperature: float = None) -> str:
+    if not ANTHROPIC_API_KEY:
+        raise RuntimeError("ANTHROPIC_API_KEY no está configurada en el servidor")
+    body = {"model": ANTHROPIC_MODEL, "max_tokens": max_tokens, "system": system, "messages": messages}
+    if temperature is not None:
+        body["temperature"] = temperature
     resp = requests.post(
         ANTHROPIC_API_URL,
         headers={
@@ -48,12 +59,7 @@ def ask(message: str, history: list) -> str:
             "anthropic-version": ANTHROPIC_VERSION,
             "content-type": "application/json",
         },
-        json={
-            "model": ANTHROPIC_MODEL,
-            "max_tokens": MAX_TOKENS,
-            "system": SYSTEM_PROMPT,
-            "messages": messages,
-        },
+        json=body,
         timeout=30,
     )
     if resp.status_code >= 400:

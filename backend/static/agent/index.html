@@ -543,11 +543,144 @@ async function askClaude(message, history){
   const resp = await fetch('/api/agent/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
-    body: JSON.stringify({ message, history })
+    body: JSON.stringify({ message, history, lessons: leccionesParaPrompt() })
   });
   if(!resp.ok) throw new Error('http-' + resp.status);
   const data = await resp.json();
-  return data.reply;
+  return { reply: data.reply, correction: !!data.correction };
+}
+
+/* ============================================================
+   AUTO-MEJORA (10/12/2026, portada de Burbujita): cuando corriges al
+   agente, el servidor saca una lección (backend/automejora.py) y se
+   añade a sus instrucciones; cada 3 días (con 15 charlas o más) revisa
+   sus lecciones y su forma de aprender, y se deshace solo si empeora.
+   El estado vive AQUÍ (localStorage): el disco de Render se borra.
+   Órdenes: «mejórate», «¿cómo vas mejorando?», «deshaz la última
+   mejora», «¿qué has aprendido?».
+   ============================================================ */
+const APRENDIZAJE_KEY = 'siliun_aprendizaje_v1';
+const MIN_CHARLAS = 15, CADA_MS = 3 * 24 * 3600 * 1000, EN_PROMPT = 12;
+
+function cargarAprendizaje(){
+  try{ const e = JSON.parse(localStorage.getItem(APRENDIZAJE_KEY) || 'null'); if(e && typeof e === 'object') return e; }catch(_){}
+  return { lecciones: [], charlas: 0, correcciones: 0, historial: [] };
+}
+function guardarAprendizaje(e){ try{ localStorage.setItem(APRENDIZAJE_KEY, JSON.stringify(e)); }catch(_){} }
+function leccionesParaPrompt(){ return (cargarAprendizaje().lecciones || []).slice(0, EN_PROMPT).map(l => l.texto); }
+
+// Una sola cola: así una lección y un ciclo nunca se pisan el estado.
+let colaAprendizaje = Promise.resolve();
+function enCola(f){ colaAprendizaje = colaAprendizaje.then(f).catch(()=>{}); return colaAprendizaje; }
+
+async function llamarAprendizaje(ruta, cuerpo){
+  const token = getToken();
+  if(!token) throw new Error('no-token');
+  const r = await fetch(ruta, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+    body: JSON.stringify(cuerpo)
+  });
+  if(!r.ok) throw new Error('http-' + r.status);
+  return r.json();
+}
+
+function lunesDe(d){
+  const l = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  l.setDate(l.getDate() - ((l.getDay() + 6) % 7));
+  const dos = n => String(n).padStart(2, '0');
+  return `${l.getFullYear()}-${dos(l.getMonth() + 1)}-${dos(l.getDate())}`;
+}
+
+function tocaMejora(e){
+  if((e.charlas || 0) < MIN_CHARLAS) return false;
+  const ultima = e.ultimoCiclo ? Date.parse(e.ultimoCiclo) : 0;
+  return Date.now() - ultima > CADA_MS;
+}
+
+// Tras cada respuesta de Claude: contar, aprender si fue corrección y, si toca, mejorar.
+function trasRespuesta(pregunta, respuestaMala, correccion, respuestaNueva, fueCorreccion){
+  enCola(async ()=>{
+    const e = cargarAprendizaje();
+    e.charlas = (e.charlas || 0) + 1;
+    if(fueCorreccion) e.correcciones = (e.correcciones || 0) + 1;
+    const sem = e.semanas || {}; const k = lunesDe(new Date());
+    sem[k] = { charlas: (sem[k]?.charlas || 0) + 1, correcciones: (sem[k]?.correcciones || 0) + (fueCorreccion ? 1 : 0) };
+    e.semanas = Object.fromEntries(Object.entries(sem).sort().slice(-8));
+    guardarAprendizaje(e);
+  });
+  if(fueCorreccion && pregunta && respuestaMala){
+    enCola(async ()=>{
+      const r = await llamarAprendizaje('/api/agent/learn', {
+        state: cargarAprendizaje(), question: pregunta, bad_reply: respuestaMala, correction: correccion, new_reply: respuestaNueva
+      });
+      guardarAprendizaje({ ...r.state, semanas: cargarAprendizaje().semanas });
+      if(r.lesson) console.log('[Siliun] lección aprendida:', r.lesson);
+    });
+  }
+  enCola(async ()=>{
+    if(!tocaMejora(cargarAprendizaje())) return;
+    const r = await llamarAprendizaje('/api/agent/improve', { state: cargarAprendizaje() });
+    guardarAprendizaje({ ...r.state, semanas: cargarAprendizaje().semanas });
+    console.log('[Siliun] ciclo de auto-mejora:', r.result);
+  });
+}
+
+function sinTildes(t){ return t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[¿?¡!.,]/g, ' ').replace(/\s+/g, ' ').trim(); }
+
+function textoResultado(r){
+  if(r.tipo === 'sin_datos') return 'De momento no hay nada que mejorar: necesito más charlas.';
+  if(r.tipo === 'deshecho') return `He deshecho mi última mejora porque ${r.motivo}.`;
+  if(r.tipo === 'nada') return 'He repasado mis lecciones y no he cambiado nada.';
+  return `Hecho. ${r.resumen}`;
+}
+
+function informeAprendizaje(){
+  const e = cargarAprendizaje();
+  const ls = e.lecciones || [];
+  const ciclos = (e.historial || []).length;
+  const pct = e.charlas ? Math.round(100 * (e.correcciones || 0) / e.charlas) : null;
+  let t = ls.length ? `Llevo ${ls.length === 1 ? '1 lección aprendida' : ls.length + ' lecciones aprendidas'} de tus correcciones` : 'Todavía no he aprendido ninguna lección: cuando me corrijas, saco una regla para no repetir el error';
+  t += ciclos ? ` y ${ciclos} ${ciclos === 1 ? 'ciclo' : 'ciclos'} de auto-mejora.` : '.';
+  if(pct !== null) t += ` Desde el último ciclo me has corregido en el ${pct} % de ${e.charlas} charlas.`;
+  const ult = (e.historial || []).slice(-1)[0];
+  if(ult) t += ` Último cambio: ${ult.cambios}`;
+  const faltan = Math.max(0, MIN_CHARLAS - (e.charlas || 0));
+  if(faltan) t += ` Para el siguiente ciclo faltan ${faltan} charlas.`;
+  return t;
+}
+
+// Devuelve el texto de respuesta si la frase es una orden de aprendizaje; null si no.
+async function ordenAprendizaje(texto){
+  const t = sinTildes(texto).replace(/^(?:oye\s+)?siliun\s+/, '');
+  if(/^(?:como vas mejorando|como va tu (?:mejora|aprendizaje)|como estas aprendiendo)$/.test(t)) return informeAprendizaje();
+  if(/^(?:que has aprendido|que lecciones (?:tienes|has aprendido)|ensename (?:tus|lo que has) (?:lecciones|aprendido))$/.test(t)){
+    const ls = cargarAprendizaje().lecciones || [];
+    return ls.length ? 'Esto he aprendido de tus correcciones:\n' + ls.map(l => '• ' + (l.veces > 1 ? `(×${l.veces}) ` : '') + l.texto).join('\n') : informeAprendizaje();
+  }
+  if(/^(?:deshaz|deshacer) (?:la|tu) ultima mejora$/.test(t)){
+    let respuesta = 'No hay mejora que deshacer.';
+    await enCola(async ()=>{
+      const e = cargarAprendizaje();
+      if(!e.copia) return;
+      e.lecciones = e.copia.lecciones; e.criterios = e.copia.criterios; e.copia = null; e.tasaAntes = null;
+      e.deshechos = (e.deshechos || 0) + 1;
+      e.historial = [...(e.historial || []), { fecha: new Date().toISOString(), charlas: e.charlas || 0, correcciones: e.correcciones || 0, cambios: 'Deshecho a petición del dueño.' }].slice(-10);
+      guardarAprendizaje(e);
+      respuesta = 'Hecho: he vuelto a mis lecciones y criterios de antes.';
+    });
+    return respuesta;
+  }
+  if(/^(?:mejorate|mejora(?:te)? ahora|haz un ciclo de mejora)$/.test(t)){
+    let respuesta = 'No conecto con el servidor ahora mismo. Revisa el token (⚙).';
+    await enCola(async ()=>{
+      const r = await llamarAprendizaje('/api/agent/improve', { state: cargarAprendizaje(), force: true });
+      guardarAprendizaje({ ...r.state, semanas: cargarAprendizaje().semanas });
+      respuesta = textoResultado(r.result);
+    });
+    return respuesta;
+  }
+  return null;
 }
 
 async function handleUserText(text){
@@ -564,9 +697,23 @@ async function handleUserText(text){
   renderChat();
 
   let answer, matchedEntry = null;
+  const orden = await ordenAprendizaje(text);
+  if(orden !== null){
+    chatLog.pop();
+    chatLog.push({ role:'agent', text: orden });
+    renderChat();
+    speak(orden);
+    return;
+  }
   try{
-    answer = await askClaude(text, history);
+    const r = await askClaude(text, history);
+    answer = r.reply;
     setStatus('connected');
+    // Pregunta y respuesta anteriores: las que se corrigen si esto es una corrección.
+    const prevAgent = [...history].reverse().find(m => m.role === 'agent');
+    const prevUser = history.length && history[history.length - 1].role === 'agent'
+      ? [...history.slice(0, -1)].reverse().find(m => m.role === 'user') : null;
+    trasRespuesta(prevUser?.text, prevAgent?.text, text, answer, r.correction);
   }catch(err){
     setStatus('local');
     matchedEntry = findLocalMatch(text);

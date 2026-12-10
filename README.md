@@ -189,6 +189,29 @@ el otro abre tu agente.
   conocimiento local sobre 369/Tesla/Cábala (la misma del archivo
   original) — sigue siendo útil offline, solo que sin IA real.
 
+### 6.1 Auto-mejora recursiva (10/12/2026, portada de Burbujita)
+
+El agente aprende de tus correcciones (`backend/automejora.py`):
+
+- **Lecciones.** Si le corriges («no, eso no es así…», «me refería a…», «no me
+  has entendido», o repites casi lo mismo), Claude saca una regla corta y se
+  añade a sus instrucciones en las siguientes charlas.
+- **Ciclo de mejora** (cada 3 días como mucho, con 15 charlas o más): fusiona
+  lecciones repetidas, concreta las vagas y reescribe los *criterios* con que
+  aprende. Si después le corriges claramente más (prueba estadística), el
+  ciclo se deshace solo.
+- **Órdenes en el chat:** «mejórate», «¿cómo vas mejorando?», «¿qué has
+  aprendido?», «deshaz la última mejora».
+- **Dónde se guarda:** en el navegador (`localStorage`, clave
+  `siliun_aprendizaje_v1`), no en el servidor, porque el disco de Render
+  gratuito se borra. Cada dispositivo aprende por su cuenta; borrar los datos
+  del navegador borra lo aprendido.
+- **Seguridad:** nada de lo aprendido puede tocar permisos, confirmaciones,
+  herramientas ni el núcleo (filtro `PROHIBIDO`); el servidor valida el
+  estado que llega del navegador. Límite aparte: `AGENT_LEARN_DAILY_LIMIT`
+  (60/día) para `/api/agent/learn` y `/api/agent/improve`.
+- **Pruebas:** `python -m pytest backend/tests -q` (64, sin red).
+
 ## 7. Organismo IA Local (`/organismo/*`, autosuficiente)
 
 Implementación del documento *Organismo IA Local · Arquitectura
