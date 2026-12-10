@@ -4,3 +4,5 @@ __pycache__/
 data/
 .streamlit/secrets.toml
 venv/
+_data/
+.pytest_cache/

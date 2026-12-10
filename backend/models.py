@@ -77,3 +77,19 @@ class AgentChatMessage(BaseModel):
 class AgentChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
     history: List[AgentChatMessage] = Field(default_factory=list)
+    # Lecciones aprendidas que guarda el navegador (backend/automejora.py).
+    lessons: List[str] = Field(default_factory=list, max_length=40)
+
+
+class AgentLearnRequest(BaseModel):
+    """Una corrección del dueño: el servidor saca la lección y devuelve el estado."""
+    state: Dict[str, Any] = Field(default_factory=dict)
+    question: str = Field(..., max_length=4000)
+    bad_reply: str = Field(..., max_length=4000)
+    correction: str = Field(..., max_length=4000)
+    new_reply: str = Field("", max_length=4000)
+
+
+class AgentImproveRequest(BaseModel):
+    state: Dict[str, Any] = Field(default_factory=dict)
+    force: bool = False
